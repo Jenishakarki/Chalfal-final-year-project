@@ -6,6 +6,12 @@ import { useAuth } from "../context/AuthContext.jsx";
 
 const SOCKET_URL = "https://chalfal.onrender.com";
 
+// Uses Vercel env var if set, otherwise falls back to your free-tier key
+const GEMINI_API_KEY =
+  import.meta.env.VITE_GEMINI_API_KEY || "AIzaSyDZirtCfjjA-L8AWrluCHCnoWUTdOQMLHA";
+const GEMINI_ENDPOINT =
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+
 const BASE_PEER_CONFIG = {
   trickle: true,
   config: {
@@ -106,10 +112,10 @@ const CopyIcon = () => (
 );
 
 // ==========================================
-// Reliable Free Translation Engine (EN / NE / HI)
+// Gemini AI Translation Engine (EN / NE / HI)
 // ==========================================
 const translationCache = new Map();
-const providerCooldown = new Map();
+let geminiCooldownUntil = 0;
 let lastHttpCallAt = 0;
 
 const getBaseLang = (code) => {
@@ -202,7 +208,7 @@ function normalizeSpeechText(text, srcBase) {
   return clean;
 }
 
-function splitIntoChunks(text, maxChars = 350) {
+function splitIntoChunks(text, maxChars = 400) {
   const clean = (text || "").replace(/\s+/g, " ").trim();
   if (clean.length <= maxChars) return [clean];
 
@@ -215,7 +221,9 @@ function splitIntoChunks(text, maxChars = 350) {
       continue;
     }
 
-    const clauses = sentence.split(/(?<=,|;)\s+|\s+(?=(?:and|but|because|so|or|तर|अनि|किनभने|और|लेकिन|क्योंकि)\s)/i);
+    const clauses = sentence.split(
+      /(?<=,|;)\s+|\s+(?=(?:and|but|because|so|or|तर|अनि|किनभने|और|लेकिन|क्योंकि)\s)/i
+    );
     let current = "";
 
     for (const clause of clauses) {
@@ -253,161 +261,81 @@ function splitIntoChunks(text, maxChars = 350) {
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function fetchWithTimeout(url, timeoutMs = 5000) {
-  // Polite 180ms minimum spacing between outbound translation requests to avoid 429 bursts
-  const sinceLast = Date.now() - lastHttpCallAt;
-  if (sinceLast < 180) {
-    await wait(180 - sinceLast);
-  }
-  lastHttpCallAt = Date.now();
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
-  try {
-    return await fetch(url, { signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-const isCoolingDown = (key) => (providerCooldown.get(key) || 0) > Date.now();
-const setCooldown = (key, ms = 15000) => providerCooldown.set(key, Date.now() + ms);
-
-async function callGoogleGtx(chunk, sl, tl) {
-  const url =
-    `https://translate.googleapis.com/translate_a/single?client=gtx` +
-    `&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}` +
-    `&dt=t&q=${encodeURIComponent(chunk)}`;
-
-  const res = await fetchWithTimeout(url, 5000);
-  if (res.status === 429) {
-    setCooldown("gtx", 15000);
-    return null;
-  }
-  if (!res.ok) return null;
-
-  const data = await res.json();
-  if (!Array.isArray(data?.[0])) return null;
-
-  const translated = data[0]
-    .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
-    .join("")
-    .trim();
-  const detectedLang = typeof data?.[2] === "string" ? data[2] : sl;
-  return translated ? { text: translated, detectedLang, ok: true } : null;
-}
-
-async function callGoogleDict(chunk, sl, tl) {
-  const url =
-    `https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex` +
-    `&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}` +
-    `&dt=t&q=${encodeURIComponent(chunk)}`;
-
-  const res = await fetchWithTimeout(url, 5000);
-  if (res.status === 429) {
-    setCooldown("dict", 15000);
-    return null;
-  }
-  if (!res.ok) return null;
-
-  const data = await res.json();
-  let translated = "";
-  let detectedLang = sl;
-
-  if (Array.isArray(data?.sentences)) {
-    translated = data.sentences.map((s) => s?.trans || "").join("").trim();
-    if (typeof data?.src === "string") detectedLang = data.src;
-  } else if (Array.isArray(data?.[0])) {
-    translated = data[0]
-      .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
-      .join("")
-      .trim();
-    if (typeof data?.[2] === "string") detectedLang = data[2];
-  }
-
-  return translated ? { text: translated, detectedLang, ok: true } : null;
-}
-
-async function translateSingleChunkHttp(chunk, src, tgt) {
+async function translateSingleChunkAI(chunk, src, tgt) {
   const cacheKey = `${src}:${tgt}:${chunk.toLowerCase()}`;
   if (translationCache.has(cacheKey)) {
     return translationCache.get(cacheKey);
   }
 
-  const saveAndReturn = (res) => {
-    if (res?.ok) {
+  if (Date.now() < geminiCooldownUntil) {
+    return { text: "", detectedLang: src, ok: false };
+  }
+
+  // Polite 200ms spacing between requests to stay safely within free-tier RPM
+  const sinceLast = Date.now() - lastHttpCallAt;
+  if (sinceLast < 200) {
+    await wait(200 - sinceLast);
+  }
+  lastHttpCallAt = Date.now();
+
+  const langNames = { en: "English", ne: "Nepali", hi: "Hindi" };
+  const targetName = langNames[tgt] || tgt;
+  const sourceName = langNames[src] || "the spoken language";
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("timeout"), 7000);
+
+  try {
+    const res = await fetch(GEMINI_ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: `Translate the following spoken sentence from ${sourceName} to natural ${targetName}. Return ONLY the translated text, with no quotes, markdown, or explanations.\n\nText: ${chunk}`,
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          maxOutputTokens: 256,
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    if (res.status === 429) {
+      geminiCooldownUntil = Date.now() + 10000;
+      console.warn("Gemini free-tier rate limit reached; cooling down 10s.");
+      return { text: "", detectedLang: src, ok: false };
+    }
+
+    if (!res.ok) {
+      console.warn("Gemini API HTTP error:", res.status);
+      return { text: "", detectedLang: src, ok: false };
+    }
+
+    const data = await res.json();
+    const translated = data?.candidates?.[0]?.content?.parts?.[0]?.text
+      ?.trim()
+      ?.replace(/^["'“”]+|["'“”]+$/g, "");
+
+    if (translated) {
+      const result = { text: translated, detectedLang: src, ok: true };
       if (translationCache.size > 1200) translationCache.clear();
-      translationCache.set(cacheKey, res);
+      translationCache.set(cacheKey, result);
+      return result;
     }
-    return res;
-  };
-
-  // 1. Primary: Google Translate GTX
-  if (!isCoolingDown("gtx")) {
-    try {
-      let res = await callGoogleGtx(chunk, src, tgt);
-      if (res && normalizeForCompare(res.text) === normalizeForCompare(chunk) && src !== "auto") {
-        const autoRes = await callGoogleGtx(chunk, "auto", tgt);
-        if (autoRes && normalizeForCompare(autoRes.text) !== normalizeForCompare(chunk)) {
-          res = autoRes;
-        }
-      }
-      if (res) return saveAndReturn(res);
-    } catch {}
-  }
-
-  // 2. Backup Google client on translate.googleapis.com
-  if (!isCoolingDown("dict")) {
-    try {
-      const res = await callGoogleDict(chunk, src, tgt);
-      if (res) return saveAndReturn(res);
-    } catch {}
-  }
-
-  // 3. Fallback: MyMemory API
-  if (!isCoolingDown("mymemory")) {
-    try {
-      let mmSrc = src;
-      if (mmSrc === "auto") {
-        mmSrc = /[\u0900-\u097F]/.test(chunk) ? (tgt === "hi" ? "ne" : "hi") : "en";
-      }
-      if (mmSrc !== tgt) {
-        const url =
-          `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}` +
-          `&langpair=${encodeURIComponent(`${mmSrc}|${tgt}`)}`;
-        const res = await fetchWithTimeout(url, 5000);
-        if (res.status === 429) {
-          setCooldown("mymemory", 30000);
-        } else if (res.ok) {
-          const data = await res.json();
-          const translated = (data?.responseData?.translatedText || "").trim();
-          const isWarning = /MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID LANGUAGE/i.test(translated);
-          if (data?.responseStatus === 200 && translated && !isWarning) {
-            return saveAndReturn({ text: translated, detectedLang: mmSrc, ok: true });
-          }
-        }
-      }
-    } catch {}
-  }
-
-  // 4. Last resort: Lingva proxy
-  if (!isCoolingDown("lingva")) {
-    try {
-      const pathSafe = chunk.replace(/\//g, " ");
-      const url = `https://lingva.ml/api/v1/${encodeURIComponent(src)}/${encodeURIComponent(tgt)}/${encodeURIComponent(pathSafe)}`;
-      const res = await fetchWithTimeout(url, 4000);
-      if (res.ok) {
-        const data = await res.json();
-        const translated = (data?.translation || "").trim();
-        if (translated) {
-          return saveAndReturn({ text: translated, detectedLang: src, ok: true });
-        }
-      } else {
-        setCooldown("lingva", 45000);
-      }
-    } catch {
-      setCooldown("lingva", 45000);
-    }
+  } catch (err) {
+    console.warn("Gemini AI translation error:", err);
+  } finally {
+    clearTimeout(timer);
   }
 
   return { text: "", detectedLang: src, ok: false };
@@ -1021,7 +949,6 @@ function Meeting() {
   const streamRef = useRef(null);
   const screenStreamRef = useRef(null);
   const peersRef = useRef([]);
-  const nativeTranslatorsRef = useRef(new Map()); // Tier 0 Chrome/Edge on-device translators
 
   const myLanguageRef = useRef(myLanguage);
   const mutedRef = useRef(muted);
@@ -1040,71 +967,6 @@ function Meeting() {
   useEffect(() => { panelTabRef.current = panelTab; }, [panelTab]);
 
   const userName = user?.fullName || "Guest";
-
-  // Pre-warm Chrome/Edge built-in on-device translator on user click (zero rate limits for EN <-> HI)
-  const warmupNativeTranslators = useCallback((targetLangCode) => {
-    if (typeof window === "undefined" || !("Translator" in window)) return;
-    const tgt = getBaseLang(targetLangCode);
-    if (tgt === "auto") return;
-
-    SUPPORTED_LANGUAGES.forEach(({ code }) => {
-      const src = getBaseLang(code);
-      if (src === tgt || src === "auto") return;
-      const key = `${src}->${tgt}`;
-      if (nativeTranslatorsRef.current.has(key)) return;
-
-      try {
-        const pending = window.Translator.create({
-          sourceLanguage: src,
-          targetLanguage: tgt,
-        })
-          .then((instance) => {
-            nativeTranslatorsRef.current.set(key, instance);
-            return instance;
-          })
-          .catch(() => {
-            nativeTranslatorsRef.current.set(key, false);
-            return null;
-          });
-        nativeTranslatorsRef.current.set(key, pending);
-      } catch {
-        nativeTranslatorsRef.current.set(key, false);
-      }
-    });
-  }, []);
-
-  const tryNativeTranslate = useCallback(async (preparedText, src, tgt) => {
-    if (typeof window === "undefined" || !("Translator" in window)) return null;
-    if (src === "auto" || tgt === "auto" || src === tgt) return null;
-
-    const key = `${src}->${tgt}`;
-    const cached = nativeTranslatorsRef.current.get(key);
-    if (cached === false) return null;
-
-    try {
-      let instance = cached;
-      if (instance && typeof instance.then === "function") {
-        instance = await instance;
-      }
-      if (!instance) {
-        const availability = await window.Translator.availability({
-          sourceLanguage: src,
-          targetLanguage: tgt,
-        });
-        if (availability !== "available") return null;
-        instance = await window.Translator.create({
-          sourceLanguage: src,
-          targetLanguage: tgt,
-        });
-        nativeTranslatorsRef.current.set(key, instance);
-      }
-
-      const translated = (await instance.translate(preparedText)).trim();
-      return translated ? { text: translated, detectedLang: src, ok: true } : null;
-    } catch {
-      return null;
-    }
-  }, []);
 
   const translateTextReliably = useCallback(
     async (text, declaredSourceLang, targetLang) => {
@@ -1125,31 +987,20 @@ function Meeting() {
         return translationCache.get(fullCacheKey);
       }
 
-      // Tier 0: Unlimited on-device browser translator (e.g., EN <-> HI on Chrome Desktop)
-      const nativeRes = await tryNativeTranslate(prepared, src, tgt);
-      if (nativeRes?.ok) {
-        if (translationCache.size > 1200) translationCache.clear();
-        translationCache.set(fullCacheKey, nativeRes);
-        return nativeRes;
-      }
-
-      // Tiers 1–4: Chunked HTTP translation (Google GTX -> Google dict -> MyMemory -> Lingva)
-      const chunks = splitIntoChunks(prepared, 350);
+      const chunks = splitIntoChunks(prepared, 400);
       const runChunks = async () => {
         const results = [];
-        // Sequential per chunk avoids burst 429s on long multi-chunk sentences
         for (const chunk of chunks) {
-          results.push(await translateSingleChunkHttp(chunk, src, tgt));
+          results.push(await translateSingleChunkAI(chunk, src, tgt));
         }
         return results;
       };
 
       let chunkResults = await runChunks();
 
-      // If all providers temporarily rate-limited, wait 1.4s and retry once cleanly
-      if (!chunkResults.some((r) => r.ok && r.text)) {
-        await wait(1400);
-        providerCooldown.clear();
+      // Retry once cleanly if Gemini hit a transient glitch
+      if (!chunkResults.some((r) => r.ok && r.text) && Date.now() >= geminiCooldownUntil) {
+        await wait(1200);
         chunkResults = await runChunks();
       }
 
@@ -1176,7 +1027,7 @@ function Meeting() {
 
       return finalRes;
     },
-    [tryNativeTranslate]
+    []
   );
 
   const updatePeerSubtitle = useCallback((socketId, payload) => {
@@ -1210,7 +1061,7 @@ function Meeting() {
   }, []);
 
   // ==========================================
-  // Incoming Subtitle Handler (0 API calls for interim, 1 accurate call per final sentence)
+  // Incoming Subtitle Handler (0 AI calls for interim, 1 AI call per final sentence)
   // ==========================================
   const handleIncomingSubtitle = useCallback(
     async (socketId, text, sourceLang, isInterim, senderName) => {
@@ -1250,8 +1101,7 @@ function Meeting() {
         return;
       }
 
-      // 2. Interim caption -> display live spoken words immediately with ZERO HTTP requests
-      //    (prevents hitting rate limits after 1 minute!)
+      // 2. Interim caption -> display live spoken words immediately with ZERO AI calls
       if (isInterim) {
         updatePeerSubtitle(socketId, {
           original: cleanText,
@@ -1265,7 +1115,7 @@ function Meeting() {
         return;
       }
 
-      // 3. Finalized sentence -> translate once accurately
+      // 3. Finalized sentence -> translate once with Gemini AI
       const finalSeq = (latestFinalSeqRef.current[socketId] || 0) + 1;
       latestFinalSeqRef.current[socketId] = finalSeq;
 
@@ -1328,12 +1178,10 @@ function Meeting() {
   const handleLanguageChange = (nextLang) => {
     myLanguageRef.current = nextLang;
     setMyLanguage(nextLang);
-    warmupNativeTranslators(nextLang);
   };
 
   const handleJoinSubmit = (e) => {
     e.preventDefault();
-    warmupNativeTranslators(myLanguageRef.current);
     setHasJoined(true);
   };
 
@@ -1384,7 +1232,6 @@ function Meeting() {
       if (!clean || !socketRef.current) return;
 
       const now = Date.now();
-      // Skip exact duplicate if pause-flush fired right before Chrome's isFinal
       if (
         normalizeForCompare(clean) === normalizeForCompare(lastEmittedFinal) &&
         now - lastEmittedFinalAt < 4000
@@ -1454,7 +1301,6 @@ function Meeting() {
     const startFreshRecognition = () => {
       if (isDisposed || fatalPermissionError || mutedRef.current) return;
 
-      // Always ensure previous instance is fully detached before creating a new one
       if (recognition) {
         detachAndStopCurrent();
         scheduleRestart(300);
@@ -1507,7 +1353,6 @@ function Meeting() {
             });
           }
 
-          // Flush automatically after a 1.2s pause so listeners never wait long for translation
           if (pauseFlushTimer) clearTimeout(pauseFlushTimer);
           pauseFlushTimer = setTimeout(() => {
             if (unfinalizedInterim) {
@@ -1531,7 +1376,6 @@ function Meeting() {
           console.error("Speech recognition permission denied:", event.error);
           return;
         }
-        // Recover cleanly from network/audio-capture/aborted glitches
         if (event.error !== "no-speech") {
           recycleSession(event.error === "network" ? 1000 : 450);
         }
@@ -1553,8 +1397,6 @@ function Meeting() {
 
     startFreshRecognition();
 
-    // Proactive 60s-limit guard + dead-session watchdog:
-    // Chrome silently kills SpeechRecognition around 60s, so we recycle cleanly at 42s (when quiet) or 55s max!
     watchdogTimer = setInterval(() => {
       if (isDisposed || fatalPermissionError || mutedRef.current) return;
 
@@ -1582,19 +1424,6 @@ function Meeting() {
       detachAndStopCurrent();
     };
   }, [hasJoined, muted, myLanguage, roomCode, userName, appendTranscript]);
-
-  // Clean up native translators on unmount
-  useEffect(() => {
-    const map = nativeTranslatorsRef.current;
-    return () => {
-      map.forEach((val) => {
-        if (val && typeof val.destroy === "function") {
-          try { val.destroy(); } catch {}
-        }
-      });
-      map.clear();
-    };
-  }, []);
 
   // ==========================================
   // 2. Core WebRTC & Socket Connection
@@ -1898,7 +1727,7 @@ function Meeting() {
               <span className="status-dot" />
               {serverStatus === "waking"
                 ? "Waking Server..."
-                : "Server Ready • English / Nepali / Hindi Live Translation"}
+                : "Server Ready • Gemini AI Live Translation (EN / NE / HI)"}
             </div>
 
             <div className="lobby-toggles">
@@ -1927,7 +1756,7 @@ function Meeting() {
                     <TranslateIcon /> Select your language
                   </span>
                   <span className="form-hint">
-                    Shows both what the other person speaks and its live translation in your language.
+                    Shows both what the other person speaks and its live AI translation in your language.
                   </span>
                 </label>
                 <select
@@ -2004,7 +1833,7 @@ function Meeting() {
               : muted
               ? "Mic Muted"
               : micState === "listening"
-              ? "Live Translate"
+              ? "AI Translate"
               : "Syncing Mic..."}
           </span>
         </div>
@@ -2195,7 +2024,7 @@ const PeerVideo = memo(function PeerVideo({ peer, stream, name, muted, videoOff,
                   <span className="lang-tag tgt">{getLangName(subtitle.targetLang)}</span>
                   <span>
                     {subtitle.failed
-                      ? "Translation temporarily busy — retrying next sentence"
+                      ? "AI translation temporarily busy — retrying next sentence"
                       : subtitle.translated ||
                         (subtitle.isLive ? "Listening..." : "Translating...")}
                   </span>
@@ -2268,7 +2097,7 @@ const SidePanel = memo(function SidePanel({
         <div className="panel-list">
           {transcriptHistory.length === 0 && (
             <div className="empty-state">
-              Spoken sentences and their translations will appear here in real time.
+              Spoken sentences and their AI translations will appear here in real time.
             </div>
           )}
           {transcriptHistory.map((item) => {
