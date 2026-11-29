@@ -25,6 +25,100 @@ app.use(express.json());
 app.use("/api/auth", authRoutes);
 app.use("/api/meetings", meetingRoutes);
 
+// -------------------- GEMINI AI TRANSLATION ROUTE --------------------
+const GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.8-flash",
+];
+
+const LANG_NAMES = {
+  en: "English",
+  ne: "Nepali",
+  hi: "Hindi",
+};
+
+app.post("/api/translate", async (req, res) => {
+  const { text, sourceLang, targetLang } = req.body || {};
+  const cleanText = typeof text === "string" ? text.trim() : "";
+
+  if (!cleanText || !targetLang) {
+    return res.status(400).json({ error: "Missing text or targetLang", ok: false });
+  }
+
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    return res.status(500).json({ error: "GEMINI_API_KEY is not set on Render", ok: false });
+  }
+
+  const targetName = LANG_NAMES[targetLang] || targetLang;
+  const sourceName = LANG_NAMES[sourceLang] || "the spoken language";
+
+  let lastStatus = 502;
+  let lastError = "AI translation failed";
+
+  for (const model of GEMINI_MODELS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [
+                {
+                  text: `You are a real-time meeting translator. Translate spoken ${sourceName} into natural ${targetName}. Return ONLY the translated text with no quotes, markdown, or explanations.`,
+                },
+              ],
+            },
+            contents: [{ role: "user", parts: [{ text: cleanText }] }],
+            generationConfig: {
+              maxOutputTokens: 1024,
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        lastStatus = response.status;
+        lastError = data?.error?.message || `HTTP ${response.status}`;
+        console.error(`[${model}] Gemini error ${response.status}:`, lastError);
+        // Stop immediately on invalid/blocked API key
+        if (response.status === 401 || response.status === 403) break;
+        continue;
+      }
+
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const translated = parts
+        .filter((p) => !p.thought && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("")
+        .trim()
+        .replace(/^["'“”]+|["'“”]+$/g, "");
+
+      if (translated) {
+        return res.json({ translated, model, ok: true });
+      }
+    } catch (err) {
+      console.error(`[${model}] Translation request failed:`, err.message || err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return res.status(lastStatus).json({ error: lastError, ok: false });
+});
+
 app.get("/", (req, res) => {
   res.send("Chalfal API is running.");
 });
@@ -98,26 +192,21 @@ io.on("connection", (socket) => {
   });
 
   // 6. LIVE TRANSLATION / SUBTITLES
-  
-  // --- NEW: Handle Interim (no-delay) Speech Text ---
-  socket.on("send-interim-subtitle", ({ roomCode, text, name }) => {
-    // Broadcast the transcribed interim text to everyone ELSE in the room with no delay
+  socket.on("send-interim-subtitle", ({ roomCode, text, sourceLang, name }) => {
     socket.to(roomCode).emit("receive-interim-subtitle", {
       socketId: socket.id,
       text,
-      name
+      sourceLang,
+      name,
     });
   });
 
-  // Handle Final (to be translated) Speech Text
   socket.on("send-subtitle", ({ roomCode, text, sourceLang, name }) => {
-    // Broadcast the final transcribed text to everyone ELSE in the room
-    // The receiver will handle the translation to their own language.
     socket.to(roomCode).emit("receive-subtitle", {
       socketId: socket.id,
       text,
       sourceLang,
-      name
+      name,
     });
   });
 
