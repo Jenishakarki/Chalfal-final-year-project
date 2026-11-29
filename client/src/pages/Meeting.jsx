@@ -4,13 +4,7 @@ import { io } from "socket.io-client";
 import Peer from "simple-peer";
 import { useAuth } from "../context/AuthContext.jsx";
 
-const SOCKET_URL = "https://chalfal.onrender.com";
-
-// Uses Vercel env var if set, otherwise falls back to your free-tier key
-const GEMINI_API_KEY =
-  import.meta.env.VITE_GEMINI_API_KEY || "AIzaSyDZirtCfjjA-L8AWrluCHCnoWUTdOQMLHA";
-const GEMINI_ENDPOINT =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+const SOCKET_URL = "https://chalfal-1.onrender.com";
 
 const BASE_PEER_CONFIG = {
   trickle: true,
@@ -112,10 +106,10 @@ const CopyIcon = () => (
 );
 
 // ==========================================
-// Gemini AI Translation Engine (EN / NE / HI)
+// Backend Gemini AI Translation Engine (EN / NE / HI)
 // ==========================================
 const translationCache = new Map();
-let geminiCooldownUntil = 0;
+let aiCooldownUntil = 0;
 let lastHttpCallAt = 0;
 
 const getBaseLang = (code) => {
@@ -267,8 +261,14 @@ async function translateSingleChunkAI(chunk, src, tgt) {
     return translationCache.get(cacheKey);
   }
 
-  if (Date.now() < geminiCooldownUntil) {
-    return { text: "", detectedLang: src, ok: false };
+  if (Date.now() < aiCooldownUntil) {
+    return {
+      text: "",
+      detectedLang: src,
+      ok: false,
+      fatal: false,
+      errorReason: "AI rate limit cooling down — retrying next sentence",
+    };
   }
 
   // Polite 200ms spacing between requests to stay safely within free-tier RPM
@@ -278,67 +278,91 @@ async function translateSingleChunkAI(chunk, src, tgt) {
   }
   lastHttpCallAt = Date.now();
 
-  const langNames = { en: "English", ne: "Nepali", hi: "Hindi" };
-  const targetName = langNames[tgt] || tgt;
-  const sourceName = langNames[src] || "the spoken language";
-
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("timeout"), 7000);
+  const timer = setTimeout(() => controller.abort("timeout"), 12000);
 
   try {
-    const res = await fetch(GEMINI_ENDPOINT, {
+    const res = await fetch(`${SOCKET_URL}/api/translate`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY,
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              {
-                text: `Translate the following spoken sentence from ${sourceName} to natural ${targetName}. Return ONLY the translated text, with no quotes, markdown, or explanations.\n\nText: ${chunk}`,
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          maxOutputTokens: 256,
-        },
+        text: chunk,
+        sourceLang: src,
+        targetLang: tgt,
       }),
       signal: controller.signal,
     });
 
+    const data = await res.json().catch(() => ({}));
+
     if (res.status === 429) {
-      geminiCooldownUntil = Date.now() + 10000;
-      console.warn("Gemini free-tier rate limit reached; cooling down 10s.");
-      return { text: "", detectedLang: src, ok: false };
+      aiCooldownUntil = Date.now() + 10000;
+      console.warn("AI translation rate limit (429); cooling down 10s.");
+      return {
+        text: "",
+        detectedLang: src,
+        ok: false,
+        fatal: false,
+        errorReason: "AI rate limit reached — retrying next sentence",
+      };
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      console.error("Backend Gemini auth error:", res.status, data?.error || data);
+      return {
+        text: "",
+        detectedLang: src,
+        ok: false,
+        fatal: true,
+        errorReason: `AI key error (${res.status}) — check GEMINI_API_KEY on Render`,
+      };
     }
 
     if (!res.ok) {
-      console.warn("Gemini API HTTP error:", res.status);
-      return { text: "", detectedLang: src, ok: false };
+      console.error("Backend AI translation error:", res.status, data?.error || data);
+      return {
+        text: "",
+        detectedLang: src,
+        ok: false,
+        fatal: false,
+        errorReason: data?.error
+          ? `AI error (${res.status}): ${data.error}`
+          : "AI translation temporarily busy — retrying next sentence",
+      };
     }
 
-    const data = await res.json();
-    const translated = data?.candidates?.[0]?.content?.parts?.[0]?.text
-      ?.trim()
-      ?.replace(/^["'“”]+|["'“”]+$/g, "");
-
-    if (translated) {
-      const result = { text: translated, detectedLang: src, ok: true };
+    if (data?.ok && data.translated) {
+      const result = {
+        text: data.translated,
+        detectedLang: src,
+        ok: true,
+        fatal: false,
+        errorReason: "",
+      };
       if (translationCache.size > 1200) translationCache.clear();
       translationCache.set(cacheKey, result);
       return result;
     }
   } catch (err) {
-    console.warn("Gemini AI translation error:", err);
+    console.warn("AI translation request failed:", err);
+    return {
+      text: "",
+      detectedLang: src,
+      ok: false,
+      fatal: false,
+      errorReason: "AI server waking or timed out — retrying next sentence",
+    };
   } finally {
     clearTimeout(timer);
   }
 
-  return { text: "", detectedLang: src, ok: false };
+  return {
+    text: "",
+    detectedLang: src,
+    ok: false,
+    fatal: false,
+    errorReason: "AI translation temporarily busy — retrying next sentence",
+  };
 }
 
 // ==========================================
@@ -968,67 +992,69 @@ function Meeting() {
 
   const userName = user?.fullName || "Guest";
 
-  const translateTextReliably = useCallback(
-    async (text, declaredSourceLang, targetLang) => {
-      const raw = (text || "").replace(/\s+/g, " ").trim();
-      const tgt = getBaseLang(targetLang);
-      if (!raw || tgt === "auto") {
-        return { text: raw, detectedLang: getBaseLang(declaredSourceLang), ok: true };
+  const translateTextReliably = useCallback(async (text, declaredSourceLang, targetLang) => {
+    const raw = (text || "").replace(/\s+/g, " ").trim();
+    const tgt = getBaseLang(targetLang);
+    if (!raw || tgt === "auto") {
+      return { text: raw, detectedLang: getBaseLang(declaredSourceLang), ok: true, errorReason: "" };
+    }
+
+    const src = detectEffectiveSource(raw, declaredSourceLang, targetLang);
+    if (src !== "auto" && src === tgt) {
+      return { text: raw, detectedLang: src, ok: true, errorReason: "" };
+    }
+
+    const prepared = normalizeSpeechText(raw, src);
+    const fullCacheKey = `FULL:${src}:${tgt}:${prepared.toLowerCase()}`;
+    if (translationCache.has(fullCacheKey)) {
+      return translationCache.get(fullCacheKey);
+    }
+
+    const chunks = splitIntoChunks(prepared, 400);
+    const runChunks = async () => {
+      const results = [];
+      for (const chunk of chunks) {
+        const res = await translateSingleChunkAI(chunk, src, tgt);
+        results.push(res);
+        if (res.fatal) break;
       }
+      return results;
+    };
 
-      const src = detectEffectiveSource(raw, declaredSourceLang, targetLang);
-      if (src !== "auto" && src === tgt) {
-        return { text: raw, detectedLang: src, ok: true };
-      }
+    let chunkResults = await runChunks();
+    const hitFatal = chunkResults.some((r) => r.fatal);
 
-      const prepared = normalizeSpeechText(raw, src);
-      const fullCacheKey = `FULL:${src}:${tgt}:${prepared.toLowerCase()}`;
-      if (translationCache.has(fullCacheKey)) {
-        return translationCache.get(fullCacheKey);
-      }
+    // Retry once cleanly if backend hit a transient glitch (skip retry on 401/403 or cooldown)
+    if (!hitFatal && !chunkResults.some((r) => r.ok && r.text) && Date.now() >= aiCooldownUntil) {
+      await wait(1200);
+      chunkResults = await runChunks();
+    }
 
-      const chunks = splitIntoChunks(prepared, 400);
-      const runChunks = async () => {
-        const results = [];
-        for (const chunk of chunks) {
-          results.push(await translateSingleChunkAI(chunk, src, tgt));
-        }
-        return results;
-      };
+    const anySucceeded = chunkResults.some((r) => r.ok && r.text);
+    const allSucceeded = chunkResults.length === chunks.length && chunkResults.every((r) => r.ok && r.text);
+    const firstError = chunkResults.find((r) => !r.ok && r.errorReason)?.errorReason || "";
+    const combinedText = chunkResults
+      .map((r, i) => (r.ok && r.text ? r.text : chunks[i]))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
 
-      let chunkResults = await runChunks();
+    const detectedLang =
+      chunkResults.find((r) => r.detectedLang && r.detectedLang !== "auto")?.detectedLang || src;
+    const finalRes = {
+      text: anySucceeded ? combinedText : "",
+      detectedLang,
+      ok: anySucceeded,
+      errorReason: anySucceeded ? "" : firstError,
+    };
 
-      // Retry once cleanly if Gemini hit a transient glitch
-      if (!chunkResults.some((r) => r.ok && r.text) && Date.now() >= geminiCooldownUntil) {
-        await wait(1200);
-        chunkResults = await runChunks();
-      }
+    if (allSucceeded) {
+      if (translationCache.size > 1200) translationCache.clear();
+      translationCache.set(fullCacheKey, finalRes);
+    }
 
-      const anySucceeded = chunkResults.some((r) => r.ok && r.text);
-      const allSucceeded = chunkResults.every((r) => r.ok && r.text);
-      const combinedText = chunkResults
-        .map((r, i) => (r.ok && r.text ? r.text : chunks[i]))
-        .join(" ")
-        .replace(/\s+/g, " ")
-        .trim();
-
-      const detectedLang =
-        chunkResults.find((r) => r.detectedLang && r.detectedLang !== "auto")?.detectedLang || src;
-      const finalRes = {
-        text: anySucceeded ? combinedText : "",
-        detectedLang,
-        ok: anySucceeded,
-      };
-
-      if (allSucceeded) {
-        if (translationCache.size > 1200) translationCache.clear();
-        translationCache.set(fullCacheKey, finalRes);
-      }
-
-      return finalRes;
-    },
-    []
-  );
+    return finalRes;
+  }, []);
 
   const updatePeerSubtitle = useCallback((socketId, payload) => {
     setSubtitles((prev) => ({
@@ -1088,6 +1114,7 @@ function Meeting() {
           isLive: isInterim,
           isTranslating: false,
           failed: false,
+          errorReason: "",
         });
         if (!isInterim) {
           appendTranscript({
@@ -1111,11 +1138,12 @@ function Meeting() {
           isLive: true,
           isTranslating: true,
           failed: false,
+          errorReason: "",
         });
         return;
       }
 
-      // 3. Finalized sentence -> translate once with Gemini AI
+      // 3. Finalized sentence -> translate once via Render Gemini AI route
       const finalSeq = (latestFinalSeqRef.current[socketId] || 0) + 1;
       latestFinalSeqRef.current[socketId] = finalSeq;
 
@@ -1127,6 +1155,7 @@ function Meeting() {
         isLive: false,
         isTranslating: true,
         failed: false,
+        errorReason: "",
       });
 
       try {
@@ -1151,6 +1180,7 @@ function Meeting() {
             isLive: false,
             isTranslating: false,
             failed: !result.ok,
+            errorReason: result.errorReason || "",
           });
         }
       } catch {
@@ -1163,6 +1193,7 @@ function Meeting() {
             isLive: false,
             isTranslating: false,
             failed: true,
+            errorReason: "AI translation temporarily busy — retrying next sentence",
           });
         }
       }
@@ -2024,7 +2055,8 @@ const PeerVideo = memo(function PeerVideo({ peer, stream, name, muted, videoOff,
                   <span className="lang-tag tgt">{getLangName(subtitle.targetLang)}</span>
                   <span>
                     {subtitle.failed
-                      ? "AI translation temporarily busy — retrying next sentence"
+                      ? subtitle.errorReason ||
+                        "AI translation temporarily busy — retrying next sentence"
                       : subtitle.translated ||
                         (subtitle.isLive ? "Listening..." : "Translating...")}
                   </span>
